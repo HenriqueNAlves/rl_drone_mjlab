@@ -1,10 +1,18 @@
 """Drone tilted-landing environment configuration for MJLab.
 
-Restored snapshot of the environment used for the fixed-10-degree run
-``logs/rsl_rl/drone_tilted_landing_arx/2026-11-06_13-25-10`` (``model_999.pt``):
-one 10 deg wedge for every world, 12 deg success tolerance, soft/path/route
-gates, and path weight 3000. This file is a reference copy and is not imported
-by the live task.
+Based on the environment that trained Final_model_10
+(``logs/rsl_rl/drone_tilted_landing_arx/Final_model_10``, started as run
+2026-11-06_13-25-10): one 10 deg wedge for every world, 12 deg success
+tolerance, soft/path/route gates, and path weight 3000. Its config rebuilds to
+that run's ``params/env.yaml`` (apart from the command-line num_envs/seed).
+
+Changes on top of Final_model_10 (2026-12-02):
+  * spawn heading is uniform over the full circle (+-180 deg, was +-15 deg) and
+    spawn roll/pitch is +-10 deg (was +-5 deg);
+  * ``rel_pos`` is observed in the body frame, FRD (was world frame, FLU), so
+    the policy no longer needs to know its heading. Firmware must feed the same
+    body-frame offset; a policy trained here is NOT compatible with the
+    world-frame firmware mapping used for Final_model_10.
 """
 
 from __future__ import annotations
@@ -107,13 +115,13 @@ _PLATFORM_L = 2.0 * _WEDGE_HALF_L                    # m
 # 45 deg is deliberately absent: friction is MuJoCo's default mu = 1.0 and
 # tan(45 deg) = 1.0, so at 45 deg the drone is exactly at the sliding
 # threshold and the outcome is luck, not skill.
-_PLATFORM_TILT_DEG = (0.0, 10.0, 15.0, 20.0, 30.0)
+_PLATFORM_TILT_DEG = (0.0, 10.0, 20.0, 30.0)
 _PLATFORM_TILTS = tuple(math.radians(d) for d in _PLATFORM_TILT_DEG)
 
 # The one slope every world gets, training and play alike. Set this to the
 # measured tilt of the real pad; a different angle is a different run (and a
 # different checkpoint), not a bigger batch.
-_TILT_DEG = 15.0
+_TILT_DEG = 10.0
 
 
 def _platform_rise(tilt: float) -> float:
@@ -291,12 +299,12 @@ _DR_FRICTION = (0.60, 1.00)
 _DR_INIT_XY_ABS = 0.10     # m
 _DR_INIT_Z_ABS = 0.05      # m
 _DR_INIT_VEL_ABS = 0.10    # m/s, per axis
-_DR_INIT_RP_ABS = math.radians(5.0)
-# Kept small on purpose: `rel_pos` is world-frame, so the policy only learns
-# its heading from the horizontal part of `target_up` (|sin(tilt)| = 0.17 at
-# 10 deg). Full +-180 deg becomes safe only once `rel_pos` is rotated into the
-# heading frame. See project_notes.md.
-_DR_INIT_YAW_ABS = math.radians(15.0)
+_DR_INIT_RP_ABS = math.radians(10.0)
+# Full circle: `rel_pos` is observed in the body frame, so every observation
+# term is heading-free and the policy no longer has to infer its yaw from the
+# horizontal part of `target_up`. (Not read by the reset; the live spawn uses
+# `_SPAWN_LEAN_ABS` / `_SPAWN_HEADING_ABS` below.)
+_DR_INIT_YAW_ABS = math.pi
 _DR_INIT_RATE_ABS = 0.20   # rad/s
 
 # --- Nominals -------------------------------------------------------------
@@ -365,8 +373,8 @@ _SPAWN_DISTANCE_NEAR = 1.20                          # m, keep-out radius
 _SPAWN_DISTANCE_FAR = 4.00                           # m
 _SPAWN_HEIGHT_ABS = 0.35                             # +- m  (0.15 .. 0.85)
 _SPAWN_SPEED_ABS = 0.10                              # +- m/s, per axis
-_SPAWN_LEAN_ABS = math.radians(5.0)                  # +- rad, roll and pitch
-_SPAWN_HEADING_ABS = math.radians(15.0)              # +- rad, yaw
+_SPAWN_LEAN_ABS = math.radians(10.0)                 # +- rad, roll and pitch
+_SPAWN_HEADING_ABS = math.pi                         # +- rad, yaw: full circle
 _SPAWN_SPIN_ABS = 0.20                               # +- rad/s, per axis
 
 
@@ -1381,11 +1389,21 @@ def _reset_obs_corruption(
 def drone_rel_pos(
   env: ManagerBasedRlEnv,
   asset_cfg: SceneEntityCfg = _DRONE_CFG,
+  enable_tilt_bias: bool = True,
 ) -> torch.Tensor:
+  """Drone position minus pad target, in the body frame, FRD (3,).
+
+  Body frame so the observation does not depend on heading: the spawn yaw is
+  uniform over the full circle. On hardware this is the mocap offset rotated
+  by the same attitude estimate that gives `gravity` and `target_up`, so it
+  wears the same per-episode tilt bias.
+  """
   asset: Entity = env.scene[asset_cfg.name]
-  return torch.clamp(
-    asset.data.root_link_pos_w - _target_tensor(env), -5.0, 5.0
-  )
+  rel_w = asset.data.root_link_pos_w - _target_tensor(env)
+  v = _flu_to_frd(quat_apply_inverse(asset.data.root_link_quat_w, rel_w))
+  if enable_tilt_bias:
+    v = _tilt_bias.apply(v)
+  return torch.clamp(v, -5.0, 5.0)
 
 
 def drone_lin_vel(
@@ -1930,6 +1948,7 @@ def _make_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   actor_terms = {
     "rel_pos": ObservationTermCfg(
       func=drone_rel_pos,
+      params={"asset_cfg": _DRONE_CFG, "enable_tilt_bias": not play},
       noise=GaussianNoiseCfg(std=_OBS_NOISE_POS),
       delay_min_lag=_OBS_LAG_MOCAP,
       delay_max_lag=_OBS_LAG_MOCAP,
